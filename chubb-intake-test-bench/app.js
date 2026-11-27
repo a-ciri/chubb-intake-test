@@ -7,7 +7,7 @@
   const S = window.Scoring, R = window.Rules, C = window.Checks;
   const STORE = "intake-auto-v1";
   const main = document.getElementById("main");
-  const state = { packets: null, keys: null, log: [], bench: { results: {} }, storageOk: true, work: null, running: false, stop: false };
+  const state = { packets: null, keys: null, log: [], bench: { results: {} }, challenge: {}, storageOk: true, work: null, running: false, stop: false };
 
   /* ---------- helpers ---------- */
   function h(tag, attrs, ...kids) {
@@ -42,10 +42,11 @@
       const d = JSON.parse(localStorage.getItem(STORE) || "{}");
       state.log = Array.isArray(d.log) ? d.log : [];
       state.bench = d.bench && d.bench.results ? d.bench : { results: {} };
+      state.challenge = d.challenge && typeof d.challenge === "object" ? d.challenge : {};
     } catch (_) { state.storageOk = false; }
   }
   function save() {
-    try { localStorage.setItem(STORE, JSON.stringify({ log: state.log, bench: state.bench })); }
+    try { localStorage.setItem(STORE, JSON.stringify({ log: state.log, bench: state.bench, challenge: state.challenge })); }
     catch (_) { state.storageOk = false; }
   }
   function toast(msg) {
@@ -58,7 +59,7 @@
     state.keys = JSON.parse(atob((await r.text()).trim()));
     return state.keys;
   }
-  const allPackets = () => [...state.packets.practice, ...state.packets.study];
+  const allPackets = () => [...state.packets.practice, ...(state.packets.challenge || []), ...state.packets.study];
   const packetById = id => allPackets().find(p => p.id === id);
 
   /* Call the AI function. Returns {ok, data} or {ok:false, error, status, data}. */
@@ -126,13 +127,16 @@
     const item = p => h("li", {},
       h("button", { class: "linkish", type: "button", onclick: () => startWork(p) }, p.id),
       h("span", { class: "tag plain" }, p.style === "narrative" ? "Conversational" : "Labeled"),
-      p.answer ? h("span", { class: "muted" }, notes[p.id] || "") : processed.has(p.id) && h("span", { class: "muted" }, "Processed"));
+      p.answer ? h("span", { class: "muted" }, notes[p.id] || p.note || "", p.set === "challenge" && state.challenge[p.id] ? " · Recorded" : "") : processed.has(p.id) && h("span", { class: "muted" }, "Processed"));
     return h("section", { class: "page" },
       h("h1", {}, "Process a packet"),
       h("p", { class: "lede" }, "Pick a submission. The AI drafts the record, the checks accept what they can confirm, and you review only the flagged fields."),
       h("h2", {}, "Practice packets"),
       h("p", {}, "These show the correct answers after you approve, so you can see what the checks caught."),
       h("ul", { class: "packet-list" }, state.packets.practice.map(item)),
+      (state.packets.challenge || []).length ? [h("h2", {}, "Challenge packets"),
+        h("p", {}, "Ten harder packets written for the term-paper challenge test, with answer keys fixed before any run. Each result is recorded as soon as the AI finishes; download them from the Data page."),
+        h("ul", { class: "packet-list" }, state.packets.challenge.map(item))] : null,
       h("h2", {}, "Study packets"),
       h("p", {}, "These are the 30 packets used in the benchmark. Approved records are saved to the intake log on the Data page."),
       h("ul", { class: "packet-grid" }, state.packets.study.map(item)));
@@ -180,7 +184,7 @@
       h("div", { class: "control" }, input, h("label", { class: "nip-label", for: id + "-nip" }, nip, " Not in packet")),
       h("p", { class: "evidence" }),
       h("ul", { class: "reasons" }),
-      h("div", { class: "review" }, h("label", { for: id + "-rev" }, rev, " Checked")),
+      h("div", { class: "review" }, h("label", { for: id + "-rev" }, rev, " I reviewed this value")),
       h("p", { class: "err", role: "alert" }));
     const touched = () => { if (state.work && state.work.ai.status === "ok") { rev.checked = true; row.classList.add("checked"); updateCount(); } };
     input.addEventListener("input", () => { row.querySelector(".err").textContent = ""; touched(); });
@@ -197,7 +201,7 @@
     const saveBtn = h("button", { class: "btn", type: "submit", disabled: true }, "Approve record");
     const form = h("form", { class: "form", novalidate: true, onsubmit: e => { e.preventDefault(); submitWork(); } },
       status, S.FIELDS.map(fieldRow), h("div", { class: "actionbar" }, timer, count, saveBtn));
-    const label = w.mode === "practice" ? `Practice packet ${w.packet.id}` : w.mode === "try" ? "Your text" : `Study packet ${w.packet.id}`;
+    const label = w.packet.set === "challenge" ? `Challenge packet ${w.packet.id}` : w.mode === "practice" ? `Practice packet ${w.packet.id}` : w.mode === "try" ? "Your text" : `Study packet ${w.packet.id}`;
     main.replaceChildren(h("section", { class: "work" },
       h("div", { class: "workbar" }, h("a", { href: w.mode === "try" ? "#try" : "#process" }, "← Back"), h("span", {}, label),
         w.packet.style && h("span", { class: "tag plain" }, w.packet.style === "narrative" ? "Conversational" : "Labeled")),
@@ -230,6 +234,7 @@
     w.ai = { status: "ok", seconds: res.seconds, model: d.model || "", attempts: d.attempts || 1, tokens: d.usage ? d.usage.total_tokens : "", fields: d.fields, evidence: d.evidence || {} };
     w.rules = R.extract(w.packet.text);
     w.gate = C.gate(w.packet.text, { fields: d.fields, evidence: d.evidence || {} }, w.rules);
+    if (w.packet.set === "challenge") recordChallenge(w);
     applyGate();
   }
 
@@ -257,12 +262,12 @@
     const s = w.els.status;
     if (g.held) {
       s.className = "ai-status failed";
-      s.replaceChildren(h("strong", {}, "Packet held. "), g.held + ". Every field needs a person's check.");
+      s.replaceChildren(h("strong", {}, "Packet held. "), g.held + ". Next: compare every field with the email, tick “I reviewed this value” on each, then click Approve record.");
     } else {
       s.className = "ai-status ready";
       s.textContent = review === 0
-        ? "All 10 fields were auto-accepted. You can approve, or open any field to change it."
-        : `${10 - review} of 10 fields auto-accepted. Check the ${review} flagged field${review === 1 ? "" : "s"} against the packet.`;
+        ? "Done: all 10 fields were auto-accepted. Next: skim them if you like, then click Approve record."
+        : `Done: ${10 - review} of 10 fields auto-accepted. Next: compare the ${review} orange field${review === 1 ? "" : "s"} with the email, tick “I reviewed this value”, then click Approve record.`;
     }
     w.reviewNeeded = review;
     updateCount();
@@ -284,7 +289,7 @@
     const w = state.work; if (!w || !w.els) return;
     if (w.ai.status !== "ok") { w.els.count.textContent = ""; w.els.saveBtn.disabled = w.ai.status === "pending"; return; }
     const pending = w.els.form.querySelectorAll(".rev:not(:checked)").length;
-    w.els.count.textContent = pending ? `${pending} field${pending === 1 ? "" : "s"} left to check` : "Ready to approve";
+    w.els.count.textContent = pending ? `${pending} field${pending === 1 ? "" : "s"} left to review` : "Ready: click Approve record";
     w.els.saveBtn.disabled = pending > 0;
   }
 
@@ -534,6 +539,31 @@
   const LOG_COLS = ["packet_id", "style", "approved_at", "duration_s", "ai_status", "ai_model", "ai_latency_s", "ai_attempts", "ai_tokens", "held", "fields_auto", "fields_review", "fields_changed", ...S.FIELDS.flatMap(f => [f.id, f.id + "_missing"])];
   const BENCH_COLS = ["packet_id", "style", "field", "truth", "rules_value", "rules_correct", "ai_value", "ai_correct", "ai_source_quote", "check_result", "check_reasons", "ai_model", "ai_latency_s", "tokens"];
 
+  /* Challenge test: record the AI's first answer and the checks' decision for every field, before any human edit. */
+  function recordChallenge(w) {
+    if (state.challenge[w.packet.id]) return;   // the first completed run counts; reopening a packet does not overwrite it
+    const key = w.packet.answer, fields = w.ai.fields || {}, ev = w.ai.evidence || {};
+    const as = S.scoreRecord(C.toRecord(fields), key).perField, rs = S.scoreRecord(C.toRecord(w.rules), key).perField;
+    state.challenge[w.packet.id] = S.FIELDS.map(f => ({
+      packet_id: w.packet.id, challenge: w.packet.note || "", field: f.id,
+      truth: key[f.id] === null ? "(not in packet)" : key[f.id],
+      ai_value: fields[f.id] === null || fields[f.id] === undefined ? "(not in packet)" : fields[f.id], ai_correct: as[f.id],
+      ai_source_quote: ev[f.id] || "", check_result: w.gate.fields[f.id].status === "auto" ? "auto-accepted" : "sent to person",
+      check_reasons: w.gate.fields[f.id].reasons.join("; "), packet_held: w.gate.held ? "yes" : "no",
+      outcome: as[f.id] ? (w.gate.fields[f.id].status === "auto" ? "correct, accepted" : "correct, flagged (false alarm)")
+                        : (w.gate.fields[f.id].status === "auto" ? "WRONG, ACCEPTED (slipped)" : "wrong, flagged (caught)"),
+      rules_value: w.rules[f.id] === null || w.rules[f.id] === undefined ? "(not found)" : w.rules[f.id], rules_correct: rs[f.id],
+      ai_model: w.ai.model || "", ai_latency_s: w.ai.seconds ? Math.round(w.ai.seconds * 10) / 10 : "", tokens: w.ai.tokens || "",
+      run_at: new Date().toISOString()
+    }));
+    save();
+  }
+  const CHALLENGE_COLS = ["packet_id", "challenge", "field", "truth", "ai_value", "ai_correct", "ai_source_quote", "check_result", "check_reasons", "packet_held", "outcome", "rules_value", "rules_correct", "ai_model", "ai_latency_s", "tokens", "run_at"];
+  function downloadChallenge() {
+    const rows = (state.packets.challenge || []).flatMap(p => state.challenge[p.id] || []);
+    download(`challenge-results-${today()}.csv`, toCSV(rows, CHALLENGE_COLS));
+  }
+
   async function downloadBench() {
     await loadKeys();
     const rows = [];
@@ -566,12 +596,15 @@
       h("h2", {}, "Benchmark"),
       h("p", {}, "One row per packet and field: the correct value, the rule-based and AI values, the AI's source quote, and whether the checks accepted the field or sent it to a person, with reasons."),
       h("button", { class: "btn", type: "button", disabled: benchN === 0, onclick: downloadBench }, "Download benchmark CSV"),
+      h("h2", {}, "Challenge test"),
+      h("p", {}, `One row per challenge packet and field: the answer key, the AI's first answer, the checks' decision and the outcome (caught, slipped or false alarm). ${Object.keys(state.challenge).length} of ${(state.packets.challenge || []).length} challenge packets recorded.`),
+      h("button", { class: "btn", type: "button", disabled: Object.keys(state.challenge).length === 0, onclick: downloadChallenge }, "Download challenge results CSV"),
       h("h2", {}, "Delete everything"),
       h("p", {}, "Deletes the intake log and the benchmark results from this browser. This can't be undone. Type DELETE to confirm."),
       h("label", { for: "reset-confirm" }, "Confirmation"), confirmBox,
       h("button", { class: "btn danger", type: "button", onclick: () => {
         if (confirmBox.value.trim() !== "DELETE") { msg.textContent = "Type DELETE in the box to confirm."; confirmBox.focus(); return; }
-        state.log = []; state.bench = { results: {} }; save();
+        state.log = []; state.bench = { results: {} }; state.challenge = {}; save();
         msg.textContent = "Everything deleted."; confirmBox.value = "";
       } }, "Delete everything"),
       msg);
